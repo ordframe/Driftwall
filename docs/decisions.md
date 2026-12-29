@@ -2,9 +2,23 @@
 
 Newest first. Each entry says what was decided and why.
 
+## 2026-12-29: Direct3D 11 instead of wgpu
+
+**Direct3D 11 through the `windows` crate replaces wgpu and Direct3D 12.** The comparison in `bench/README.md` showed that Driftwall was no cheaper than other native wallpaper programs. Most of its memory was the Direct3D 12 runtime. Direct3D 11 needs about a third of the memory and less than half of the CPU and GPU time for the same picture. The price is more code of our own, above all for errors that wgpu used to handle. This replaces the entries about wgpu and its settings below.
+
+**Wallpapers stay WGSL.** naga, the shader library inside wgpu, checks the WGSL and translates it to HLSL when a wallpaper is loaded. FXC then compiles it. Nothing changes for people who write wallpapers.
+
+**No upscale pass.** The swap chain has the render size, and the desktop compositor stretches it. In a test with wgpu this alone halved the GPU time and the graphics memory. The compositor does a little more work instead. How much was not measured.
+
+**The GPU is released after 30 seconds of pause.** Then about 2 MB remain. Starting again takes about 0.1 s, during which the normal wallpaper is visible. Shorter pauses keep the GPU, so that switching between windows does not flicker.
+
+**We do not hand unused pages back to Windows.** `SetProcessWorkingSetSize` lowered the number in Task Manager to 1.4 MB, but committed memory hardly changed. That is cosmetics.
+
+**naga does not protect against slow shaders.** Its loop limit is about 2^64 rounds. The loop rules of the wallpaper format need their own check before wallpapers from files are loaded (milestone 2).
+
 ## 2026-12-29: Milestone 1
 
-**wgpu 31 stays for now.** Memory is just below the 50 MB goal, see `bench/README.md`. A bare Direct3D 12 device already takes 28 MB on the test PC, so removing wgpu alone would not change the picture much. Direct3D 11 starts at 17 MB and would be the real alternative. Two settings matter: `max_non_sampler_bindings` is 256, because wgpu reserves 32 bytes for each one up front so the default of one million would reserve 32 MB. `MemoryHints::MemoryUsage` keeps the allocation blocks small.
+**wgpu 31 stays for now.** (Replaced, see above.) Memory is just below the 50 MB goal, see `bench/README.md`. A bare Direct3D 12 device already takes 28 MB on the test PC, so removing wgpu alone would not change the picture much. Direct3D 11 starts at 17 MB and would be the real alternative. Two settings matter: `max_non_sampler_bindings` is 256, because wgpu reserves 32 bytes for each one up front so the default of one million would reserve 32 MB. `MemoryHints::MemoryUsage` keeps the allocation blocks small.
 
 **`windows` 0.62 instead of the newest version.** wgpu 31 uses 0.62 itself. A second version would only add build time.
 

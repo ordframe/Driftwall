@@ -1,19 +1,36 @@
-//! All GPU work: one wallpaper pass and, below full render scale, one upscale pass.
+//! All GPU work, with Direct3D 11.
+//!
+//! There is one pass per frame. The swap chain has the render size, and the
+//! desktop compositor stretches it to the monitor while it composes the desktop
+//! anyway. That saves an upscale pass and most of the graphics memory.
 
-use std::pin::pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::task::{Context, Poll, Waker};
+use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::core::{Error, Interface};
 
-use wgpu::rwh::{RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle};
+use crate::shader::{self, ShaderStage};
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
-/// Size of the `Driftwall` struct in the shader.
-const UNIFORM_SIZE: u64 = 80;
-/// Reading GPU timestamps back costs a little, so only some frames are measured.
+/// Size of the `Driftwall` struct in the shader, in 32-bit values.
+const UNIFORMS: usize = 20;
+/// Only some frames are timed, so that measuring stays cheap.
 const TIMED_EVERY: u64 = 15;
 
 type Fallible<T> = Result<T, String>;
+
+pub struct Setup {
+    /// Must outlive the `Gpu`.
+    pub window: HWND,
+    pub monitor: HMONITOR,
+    /// Size of the monitor in pixels.
+    pub size: [u32; 2],
+    pub scale: f32,
+    pub colors: [u32; 3],
+    pub gpu_time: bool,
+}
 
 pub struct Inputs {
     pub mouse: [f32; 2],
@@ -21,51 +38,23 @@ pub struct Inputs {
 }
 
 pub struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
-    render_size: [u32; 2],
-    colors: [[f32; 4]; 3],
-    uniforms: wgpu::Buffer,
-    bind: wgpu::BindGroup,
-    pipeline: wgpu::RenderPipeline,
-    upscale: Option<Upscale>,
+    context: ID3D11DeviceContext,
+    swap_chain: IDXGISwapChain1,
+    target: Option<ID3D11RenderTargetView>,
+    uniforms: ID3D11Buffer,
+    values: [f32; UNIFORMS],
     timer: Option<Timer>,
-    lost: Arc<AtomicBool>,
     frame: u64,
     pub adapter: String,
 }
 
-struct Upscale {
-    target: wgpu::TextureView,
-    bind: wgpu::BindGroup,
-    pipeline: wgpu::RenderPipeline,
+fn step(what: &'static str) -> impl Fn(Error) -> String {
+    move |e| format!("{what}: {e}")
 }
 
-struct Timer {
-    queries: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
-    read: wgpu::Buffer,
-    state: Arc<AtomicU8>,
-    period: f32,
-}
-
-const IDLE: u8 = 0;
-const PENDING: u8 = 1;
-const READY: u8 = 2;
-const FAILED: u8 = 3;
-
-/// wgpu's native futures finish without an executor, so polling in place is enough.
-fn wait<T>(future: impl Future<Output = T>) -> T {
-    let mut future = pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-            return value;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+/// For `Create...` calls that hand their result back through a parameter.
+fn created<T>(value: Option<T>, what: &str) -> Fallible<T> {
+    value.ok_or_else(|| format!("{what}: no result"))
 }
 
 fn srgb(hex: u32) -> [f32; 4] {
@@ -73,385 +62,284 @@ fn srgb(hex: u32) -> [f32; 4] {
     [c(16), c(8), c(0), 1.0]
 }
 
-impl Gpu {
-    /// `hwnd` must outlive the returned value.
-    pub fn new(
-        hwnd: isize,
-        size: [u32; 2],
-        scale: f32,
-        colors: [u32; 3],
-        gpu_time: bool,
-    ) -> Fallible<Self> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::DX12;
-        desc.flags = wgpu::InstanceFlags::empty();
-        // Part of Windows, so there is no compiler DLL to ship.
-        desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-        let instance = wgpu::Instance::new(desc);
+fn render_size(size: [u32; 2], scale: f32) -> [u32; 2] {
+    size.map(|v| ((v as f32 * scale).round() as u32).max(1))
+}
 
-        let handle = Win32WindowHandle::new(hwnd.try_into().map_err(|_| "no window")?);
-        // SAFETY: the caller keeps the window alive until this Gpu is dropped.
-        let surface = unsafe {
-            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
-                raw_window_handle: RawWindowHandle::Win32(handle),
+/// The GPU that the monitor is connected to. On laptops with two GPUs any other
+/// choice would copy every frame from one to the other.
+fn adapter_of(monitor: HMONITOR) -> windows::core::Result<IDXGIAdapter1> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut a = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(a) {
+            let mut o = 0;
+            while let Ok(output) = adapter.EnumOutputs(o) {
+                if output.GetDesc()?.Monitor == monitor {
+                    return Ok(adapter);
+                }
+                o += 1;
+            }
+            a += 1;
+        }
+        factory.EnumAdapters1(0)
+    }
+}
+
+impl Gpu {
+    pub fn new(setup: &Setup) -> Fallible<Self> {
+        let adapter = adapter_of(setup.monitor).map_err(step("no GPU found"))?;
+        let size = render_size(setup.size, setup.scale);
+
+        let vertex = shader::compile(
+            include_str!("shaders/fullscreen.wgsl"),
+            ShaderStage::Vertex,
+            "vs_main",
+        )?;
+        let pixel = shader::compile(
+            include_str!("shaders/slow_tide.wgsl"),
+            ShaderStage::Fragment,
+            "fs_main",
+        )?;
+
+        unsafe {
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                // Everything happens on one thread, so no locks and no driver threads.
+                D3D11_CREATE_DEVICE_SINGLETHREADED
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .map_err(step("cannot open the GPU with Direct3D 11"))?;
+            let device: ID3D11Device = created(device, "GPU device")?;
+            let context: ID3D11DeviceContext = created(context, "GPU context")?;
+
+            let dxgi: IDXGIDevice1 = device.cast().map_err(step("no DXGI device"))?;
+            dxgi.SetMaximumFrameLatency(1)
+                .map_err(step("cannot limit the frame queue"))?;
+            let factory: IDXGIFactory2 = adapter.GetParent().map_err(step("no DXGI factory"))?;
+            let swap_chain = factory
+                .CreateSwapChainForHwnd(
+                    &device,
+                    setup.window,
+                    &DXGI_SWAP_CHAIN_DESC1 {
+                        Width: size[0],
+                        Height: size[1],
+                        // Not an sRGB format: wallpapers calculate in sRGB values.
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        BufferCount: 2,
+                        Scaling: DXGI_SCALING_STRETCH,
+                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                        AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .map_err(step("cannot create the desktop surface"))?;
+
+            let back: ID3D11Texture2D = swap_chain
+                .GetBuffer(0)
+                .map_err(step("cannot read the desktop surface"))?;
+            let (mut target, mut uniforms, mut vs, mut ps) = (None, None, None, None);
+            device
+                .CreateRenderTargetView(&back, None, Some(&mut target))
+                .map_err(step("cannot draw to the desktop surface"))?;
+            device
+                .CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: (UNIFORMS * 4) as u32,
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut uniforms),
+                )
+                .map_err(step("cannot create the uniform buffer"))?;
+            device
+                .CreateVertexShader(&vertex, None, Some(&mut vs))
+                .map_err(step("cannot create the vertex shader"))?;
+            device
+                .CreatePixelShader(&pixel, None, Some(&mut ps))
+                .map_err(step("cannot create the wallpaper shader"))?;
+            let uniforms: ID3D11Buffer = created(uniforms, "uniform buffer")?;
+
+            // None of this changes between frames, so it is set only once.
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(vs.as_ref(), None);
+            context.PSSetShader(ps.as_ref(), None);
+            context.PSSetConstantBuffers(0, Some(&[Some(uniforms.clone())]));
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: size[0] as f32,
+                Height: size[1] as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+
+            let mut values = [0.0; UNIFORMS];
+            values[0] = size[0] as f32;
+            values[1] = size[1] as f32;
+            values[8..].copy_from_slice(setup.colors.map(srgb).as_flattened());
+
+            let timer = if setup.gpu_time {
+                Some(Timer::new(&device).map_err(step("cannot measure GPU time"))?)
+            } else {
+                None
+            };
+            let name = adapter
+                .GetDesc1()
+                .map(|d| d.Description)
+                .unwrap_or([0; 128]);
+            let length = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+
+            Ok(Self {
+                context,
+                swap_chain,
+                target,
+                uniforms,
+                values,
+                timer,
+                frame: 0,
+                adapter: String::from_utf16_lossy(&name[..length]),
             })
         }
-        .map_err(|e| format!("cannot create the surface: {e}"))?;
-
-        // Low power picks the integrated GPU on laptops with two.
-        let adapter = wait(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no DirectX 12 GPU found: {e}"))?;
-
-        let timing = if gpu_time {
-            adapter.features() & wgpu::Features::TIMESTAMP_QUERY
-        } else {
-            wgpu::Features::empty()
-        };
-        let limits = wgpu::Limits {
-            // wgpu reserves 32 bytes for each of these up front, 32 MB by default.
-            max_non_sampler_bindings: 256,
-            ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
-        };
-        let (device, queue) = wait(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: timing,
-            required_limits: limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("cannot open the GPU: {e}"))?;
-
-        let lost = Arc::new(AtomicBool::new(false));
-        let flag = lost.clone();
-        device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
-
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: FORMAT,
-            color_space: Default::default(),
-            width: size[0],
-            height: size[1],
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 1,
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: vec![],
-        };
-        surface.configure(&device, &config);
-
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: UNIFORM_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let common = shader(&device, include_str!("shaders/present.wgsl"));
-        let wallpaper = shader(&device, include_str!("shaders/slow_tide.wgsl"));
-        let pipeline = pipeline(&device, &common, &wallpaper, "fs_main");
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[entry(0, uniforms.as_entire_binding())],
-        });
-
-        let render_size = size.map(|v| ((v as f32 * scale).round() as u32).max(1));
-        let upscale = (render_size != size)
-            .then(|| Upscale::new(&device, &queue, &common, size, render_size));
-        let timer = (!timing.is_empty()).then(|| Timer::new(&device, &queue));
-        let info = adapter.get_info();
-
-        Ok(Self {
-            device,
-            queue,
-            surface,
-            config,
-            render_size,
-            colors: colors.map(srgb),
-            uniforms,
-            bind,
-            pipeline,
-            upscale,
-            timer,
-            lost,
-            frame: 0,
-            adapter: info.name,
-        })
     }
 
     /// Draws one frame. Returns the GPU time of an earlier frame when one is ready.
     pub fn render(&mut self, inputs: &Inputs) -> Fallible<Option<f32>> {
-        if self.lost.load(Ordering::Relaxed) {
-            return Err("the GPU device was lost".into());
-        }
-        let gpu_ms = match &self.timer {
-            Some(t) => t.collect(&self.device),
-            None => None,
-        };
+        self.values[2..4].copy_from_slice(&inputs.mouse);
+        self.values[4] = inputs.time;
+        let context = &self.context;
 
-        use wgpu::CurrentSurfaceTexture as Next;
-        let output = match self.surface.get_current_texture() {
-            Next::Success(t) => t,
-            Next::Suboptimal(_) | Next::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                return Ok(gpu_ms);
-            }
-            Next::Timeout | Next::Occluded => return Ok(gpu_ms),
-            Next::Lost => return Err("the desktop surface was lost".into()),
-            Next::Validation => return Err("the desktop surface is invalid".into()),
-        };
-        let screen = output.texture.create_view(&Default::default());
-
-        self.queue
-            .write_buffer(&self.uniforms, 0, &self.uniform_bytes(inputs));
-
+        let gpu_ms = self.timer.as_mut().and_then(|t| t.collect(context));
         let timer = self
             .timer
-            .as_ref()
-            .filter(|t| self.frame.is_multiple_of(TIMED_EVERY) && t.is_idle());
+            .as_mut()
+            .filter(|t| self.frame.is_multiple_of(TIMED_EVERY) && !t.pending);
         self.frame += 1;
 
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let single = self.upscale.is_none();
-        let target = self.upscale.as_ref().map_or(&screen, |u| &u.target);
-        draw(
-            &mut encoder,
-            target,
-            &self.pipeline,
-            &self.bind,
-            timer.map(|t| t.writes(true, single)),
-        );
-        if let Some(u) = &self.upscale {
-            let writes = timer.map(|t| t.writes(false, true));
-            draw(&mut encoder, &screen, &u.pipeline, &u.bind, writes);
-        }
-        if let Some(t) = timer {
-            t.resolve(&mut encoder);
-        }
-        self.queue.submit([encoder.finish()]);
-        self.queue.present(output);
-        if let Some(t) = timer {
-            t.request();
+        unsafe {
+            context.UpdateSubresource(&self.uniforms, 0, None, self.values.as_ptr().cast(), 0, 0);
+            // Presenting unbinds the target, so this one is set for every frame.
+            context.OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
+            match timer {
+                Some(t) => t.measure(context, || context.Draw(3, 0)),
+                None => context.Draw(3, 0),
+            }
+            self.swap_chain
+                .Present(1, DXGI_PRESENT(0))
+                .ok()
+                .map_err(step("the GPU stopped working"))?;
         }
         Ok(gpu_ms)
     }
-
-    fn uniform_bytes(&self, inputs: &Inputs) -> [u8; UNIFORM_SIZE as usize] {
-        let mut values = [0f32; UNIFORM_SIZE as usize / 4];
-        values[0] = self.render_size[0] as f32;
-        values[1] = self.render_size[1] as f32;
-        values[2..4].copy_from_slice(&inputs.mouse);
-        values[4] = inputs.time;
-        values[8..].copy_from_slice(self.colors.as_flattened());
-        let mut bytes = [0; UNIFORM_SIZE as usize];
-        for (chunk, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-            *chunk = v.to_le_bytes();
-        }
-        bytes
-    }
 }
 
-fn shader(device: &wgpu::Device, source: &'static str) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    })
-}
-
-fn entry(binding: u32, resource: wgpu::BindingResource) -> wgpu::BindGroupEntry {
-    wgpu::BindGroupEntry { binding, resource }
-}
-
-fn pipeline(
-    device: &wgpu::Device,
-    vertex: &wgpu::ShaderModule,
-    fragment: &wgpu::ShaderModule,
-    entry_point: &str,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: None,
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: vertex,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: fragment,
-            entry_point: Some(entry_point),
-            compilation_options: Default::default(),
-            targets: &[Some(FORMAT.into())],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-fn draw(
-    encoder: &mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
-    bind: &wgpu::BindGroup,
-    timestamp_writes: Option<wgpu::RenderPassTimestampWrites>,
-) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                // Every pixel is overwritten; clearing is cheaper than loading old content.
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        timestamp_writes,
-        ..Default::default()
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind, &[]);
-    pass.draw(0..3, 0..1);
-}
-
-impl Upscale {
-    fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        common: &wgpu::ShaderModule,
-        size: [u32; 2],
-        render_size: [u32; 2],
-    ) -> Self {
-        let target = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: render_size[0],
-                    height: render_size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                texture_binding_view_dimension: None,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let texel = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut bytes = [0u8; 16];
-        bytes[..4].copy_from_slice(&(1.0 / size[0] as f32).to_le_bytes());
-        bytes[4..8].copy_from_slice(&(1.0 / size[1] as f32).to_le_bytes());
-        queue.write_buffer(&texel, 0, &bytes);
-
-        let pipeline = pipeline(device, common, common, "fs_upscale");
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                entry(0, wgpu::BindingResource::TextureView(&target)),
-                entry(1, wgpu::BindingResource::Sampler(&sampler)),
-                entry(2, texel.as_entire_binding()),
-            ],
-        });
-        Self {
-            target,
-            bind,
-            pipeline,
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // Direct3D destroys objects late. Without this the old swap chain could
+        // still hold the window when a new one is created for it.
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
         }
     }
+}
+
+struct Timer {
+    range: ID3D11Query,
+    begin: ID3D11Query,
+    end: ID3D11Query,
+    pending: bool,
 }
 
 impl Timer {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let buffer = |usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: 16,
-                usage,
-                mapped_at_creation: false,
-            })
+    fn new(device: &ID3D11Device) -> windows::core::Result<Self> {
+        let query = |kind| {
+            let mut query = None;
+            let desc = D3D11_QUERY_DESC {
+                Query: kind,
+                MiscFlags: 0,
+            };
+            unsafe { device.CreateQuery(&desc, Some(&mut query)) }?;
+            query.ok_or_else(Error::empty)
         };
-        Self {
-            queries: device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: None,
-                ty: wgpu::QueryType::Timestamp,
-                count: 2,
-            }),
-            resolve: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
-            read: buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
-            state: Arc::new(AtomicU8::new(IDLE)),
-            period: queue.get_timestamp_period(),
+        Ok(Self {
+            range: query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+            begin: query(D3D11_QUERY_TIMESTAMP)?,
+            end: query(D3D11_QUERY_TIMESTAMP)?,
+            pending: false,
+        })
+    }
+
+    fn measure(&mut self, context: &ID3D11DeviceContext, draw: impl FnOnce()) {
+        unsafe {
+            context.Begin(&self.range);
+            context.End(&self.begin);
+            draw();
+            context.End(&self.end);
+            context.End(&self.range);
         }
+        self.pending = true;
     }
 
-    fn is_idle(&self) -> bool {
-        self.state.load(Ordering::Acquire) == IDLE
-    }
-
-    fn writes(&self, begin: bool, end: bool) -> wgpu::RenderPassTimestampWrites<'_> {
-        wgpu::RenderPassTimestampWrites {
-            query_set: &self.queries,
-            beginning_of_pass_write_index: begin.then_some(0),
-            end_of_pass_write_index: end.then_some(1),
+    fn collect(&mut self, context: &ID3D11DeviceContext) -> Option<f32> {
+        fn read<T: Default>(context: &ID3D11DeviceContext, query: &ID3D11Query) -> T {
+            let mut value = T::default();
+            let flags = D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32;
+            // "Not ready" is a success code and leaves the zeros in place.
+            let _ = unsafe {
+                context.GetData(
+                    query,
+                    Some((&raw mut value).cast()),
+                    size_of::<T>() as u32,
+                    flags,
+                )
+            };
+            value
         }
-    }
 
-    fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
-        encoder.resolve_query_set(&self.queries, 0..2, &self.resolve, 0);
-        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
-    }
-
-    fn request(&self) {
-        self.state.store(PENDING, Ordering::Release);
-        let state = self.state.clone();
-        self.read.map_async(wgpu::MapMode::Read, .., move |r| {
-            state.store(if r.is_ok() { READY } else { FAILED }, Ordering::Release);
-        });
-    }
-
-    fn collect(&self, device: &wgpu::Device) -> Option<f32> {
-        if self.state.load(Ordering::Acquire) == PENDING {
-            let _ = device.poll(wgpu::PollType::Poll);
-        }
-        if self.state.load(Ordering::Acquire) != READY {
+        if !self.pending {
             return None;
         }
-        let ticks = self.read.get_mapped_range(..).ok().map(|view| {
-            let tick = |i: usize| {
-                let mut b = [0; 8];
-                b.copy_from_slice(&view[i..i + 8]);
-                u64::from_le_bytes(b)
-            };
-            tick(8).saturating_sub(tick(0))
-        });
-        self.read.unmap();
-        self.state.store(IDLE, Ordering::Release);
-        ticks.map(|t| t as f32 * self.period / 1e6)
+        let range: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT = read(context, &self.range);
+        if range.Frequency == 0 {
+            return None;
+        }
+        self.pending = false;
+        let begin: u64 = read(context, &self.begin);
+        let end: u64 = read(context, &self.end);
+        (!range.Disjoint.as_bool() && begin != 0 && end > begin)
+            .then(|| ((end - begin) as f64 / range.Frequency as f64 * 1000.0) as f32)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn colors_keep_their_srgb_values() {
-        assert_eq!(super::srgb(0xFF0033), [1.0, 0.0, 0.2, 1.0]);
+        assert_eq!(srgb(0xFF0033), [1.0, 0.0, 0.2, 1.0]);
+    }
+
+    #[test]
+    fn render_size_is_never_empty() {
+        assert_eq!(render_size([2560, 1440], 0.5), [1280, 720]);
+        assert_eq!(render_size([2560, 1440], 1.0), [2560, 1440]);
+        assert_eq!(render_size([1, 1], 0.25), [1, 1]);
     }
 }

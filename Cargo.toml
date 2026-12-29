@@ -8,14 +8,19 @@ repository = "https://github.com/ordframe/Driftwall"
 publish = false
 
 [dependencies]
-wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "wgsl"] }
+# Checks the WGSL and translates it to HLSL for Windows' own shader compiler.
+naga = { version = "31.0.1", features = ["wgsl-in", "hlsl-out"] }
 
-# Same version that wgpu uses internally, so the bindings are built only once.
 [dependencies.windows]
 version = "0.62.2"
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Console",
@@ -26,9 +31,6 @@ features = [
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
 ]
-
-[dev-dependencies]
-naga = { version = "31.0.1", features = ["wgsl-in"] }
 
 [profile.release]
 opt-level = 3

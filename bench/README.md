@@ -17,6 +17,25 @@ The cost of the desktop compositor (`dwm.exe`) is not included for any program.
 
 ## Results
 
+### Direct3D 11, 2026-12-29
+
+Same PC, scene and settings as milestone 1 below. The desktop was covered, "visible" was measured with `--no-pause`.
+
+| | Visible | Paused for more than 30 s | wgpu before, visible |
+|---|---|---|---|
+| Private memory, average | 16.1 MB | 2.0 MB | 46.3 MB |
+| Committed memory, maximum | 24.9 MB | 3.1 MB | 65.7 MB |
+| CPU, share of one core | 0.59% | 0.08% | 1.51% |
+| GPU, busy time | 0.51% | not measured | 1.34% |
+| Graphics memory | 10.3 MB | not measured | 41.4 MB |
+| GPU time per frame, median | 0.05 ms | none | 0.29 ms |
+
+- The paused values come from Driftwall's own report and one sample, the CPU value covers the whole pause including the first 30 seconds.
+- Memory stayed at 16.1 MB for 300 seconds and 9,000 frames. Longer runs are not tested.
+- Releasing and restarting the GPU leaves roughly 50 KB behind each time (41 cycles, committed memory while released from 8.0 to 10.0 MB).
+- GPU time per frame no longer contains an upscale pass. The desktop compositor scales now, and its cost is not included.
+- Only this one AMD card was tested.
+
 ### Milestone 1, 2026-12-29
 
 Ryzen 7 5800X3D, Radeon RX 5700 XT (driver 32.0.21045.35002), Windows 11 build 26200, 2560x1440, 30 fps, render scale 0.5, built-in example shader. One 60-second run each. A browser, Discord and a snow overlay were open.
@@ -50,16 +69,17 @@ Most of it is the Direct3D 12 runtime and the graphics driver, not wgpu's setup.
 
 ### Comparison, 2026-12-29
 
-Same PC, 2560x1440, one 60-second run each. The first three show the same scene at render scale 0.5.
+Same PC, 2560x1440, one 60-second run each. All but the last show the same scene at render scale 0.5.
 
 | | Private memory, average | Committed, maximum | CPU, share of one core | GPU, busy time |
 |---|---|---|---|---|
-| Driftwall | 46.2 MB | 67.0 MB | 1.4% | 1.32% |
+| Driftwall with Direct3D 11 (later the same day, covered desktop) | 16.1 MB | 24.9 MB | 0.6% | 0.51% |
+| Driftwall with wgpu | 46.2 MB | 67.0 MB | 1.4% | 1.32% |
 | frame-rust 3.7.0, web page | 36.4 MB | 169.6 MB | 7.7% | 1.54% |
 | Lively 2.2.1.0, web page | 223.0 MB | 347.3 MB | 8.9% | 1.68% |
 | frame-rust 3.7.0, built-in color shader, **different scene** | 44.3 MB | 69.8 MB | 1.2% | 0.52% |
 
-How to read this:
+How to read this (the text is about the wgpu version, the reason for the change to Direct3D 11):
 
 - Against web wallpapers Driftwall needs about a fifth of the CPU time. frame-rust still shows less private memory, because it hands pages back to Windows. Its committed memory is 2.5 times as high.
 - Against frame-rust's own native renderer there is no real difference in memory and CPU. That run drew about 24 instead of 30 frames per second and a simpler picture, so its GPU value is not comparable.

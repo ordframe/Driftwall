@@ -13,6 +13,7 @@ Start with `cargo run --profile quick -- --seconds 120` in a terminal that is no
 | Show the desktop with Win+D, then bring windows back | The wallpaper stays behind everything |
 | Maximize a window on the primary monitor | Terminal prints `paused` within about one second |
 | Restore or minimize it | Prints `running`, motion continues without a jump |
+| Keep it covered for more than 30 seconds, then uncover it | Prints `gpu released`. Uncovering shows the normal wallpaper for a moment, then the motion continues where it stopped |
 | Fullscreen game or video on the primary monitor | `paused` |
 | Fullscreen on the second monitor only | Stays `running` |
 | Click-through overlay across the monitor | Stays `running` |

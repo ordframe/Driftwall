@@ -8,6 +8,7 @@ mod cover;
 mod desktop;
 mod gpu;
 mod pacing;
+mod shader;
 mod stats;
 
 use std::process::ExitCode;
@@ -30,9 +31,15 @@ const COLORS: [u32; 3] = [0x071326, 0x14506B, 0x6FC3B2];
 const MSG_GPU_READY: u32 = WM_APP;
 const MSG_CHECK_COVER: u32 = WM_APP + 1;
 const MSG_STOP: u32 = WM_APP + 2;
+const MSG_GPU_RELEASED: u32 = WM_APP + 3;
 const TIMER_SAFETY: usize = 1;
 const TIMER_SETTLE: usize = 2;
 const TIMER_END: usize = 3;
+
+/// A pause this long is probably a game or a film. Then the GPU is released
+/// completely, which gives back nearly all memory. Shorter pauses keep it,
+/// because starting it again takes a moment.
+const RELEASE_AFTER: Duration = Duration::from_secs(30);
 
 /// Target for callbacks that Windows gives no user pointer.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -44,7 +51,7 @@ struct Options {
     seconds: Option<u32>,
     /// Keep rendering while covered. Only for measuring.
     no_pause: bool,
-    /// Measure GPU time per frame. Off by default: it adds about 9 MB of memory.
+    /// Measure GPU time per frame. Off by default, because it costs a little itself.
     gpu_time: bool,
 }
 
@@ -154,9 +161,9 @@ fn run(options: Options) -> Result<(), String> {
     let (seconds, no_pause) = (options.seconds, options.no_pause);
     let renderer = {
         let shared = shared.clone();
-        let (window, rect) = (hwnd.0 as isize, monitor.rect);
+        let window = hwnd.0 as isize;
         std::thread::spawn(move || {
-            if let Err(e) = render_loop(&shared, window, rect, &options) {
+            if let Err(e) = render_loop(&shared, window, &options) {
                 *shared.error.lock().unwrap() = Some(e);
                 post(MSG_STOP);
             }
@@ -175,6 +182,9 @@ fn run(options: Options) -> Result<(), String> {
             (MSG_GPU_READY, _) => {
                 desktop::place(hwnd, &layout, &monitor.rect)
                     .map_err(step("cannot place the wallpaper window"))?;
+                if running {
+                    continue;
+                }
                 running = true;
                 recorder = stats::Recorder::new(true);
                 unsafe {
@@ -185,6 +195,10 @@ fn run(options: Options) -> Result<(), String> {
                     }
                 }
                 post(MSG_CHECK_COVER);
+            }
+            // Without a surface the window would be blank. Show the normal wallpaper.
+            (MSG_GPU_RELEASED, _) => {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
             (MSG_STOP, _) | (WM_TIMER, TIMER_END) => break,
             (MSG_CHECK_COVER, _) if running => {
@@ -328,13 +342,17 @@ fn watch_windows() -> Vec<HWINEVENTHOOK> {
     .collect()
 }
 
-fn render_loop(shared: &Shared, hwnd: isize, rect: Rect, options: &Options) -> Result<(), String> {
-    let size = [rect.width() as u32, rect.height() as u32];
-    let mut gpu = gpu::Gpu::new(hwnd, size, options.scale, COLORS, options.gpu_time)?;
-    println!("gpu: {}", gpu.adapter);
-    post(MSG_GPU_READY);
-
-    // SAFETY: a private timer handle, closed when dropped.
+fn render_loop(shared: &Shared, window: isize, options: &Options) -> Result<(), String> {
+    let monitor = desktop::primary_monitor().map_err(|e| e.to_string())?;
+    let rect = monitor.rect;
+    let setup = gpu::Setup {
+        window: HWND(window as *mut _),
+        monitor: monitor.handle,
+        size: [rect.width() as u32, rect.height() as u32],
+        scale: options.scale,
+        colors: COLORS,
+        gpu_time: options.gpu_time,
+    };
     let timer = unsafe {
         CreateWaitableTimerExW(
             None,
@@ -350,14 +368,40 @@ fn render_loop(shared: &Shared, hwnd: isize, rect: Rect, options: &Options) -> R
     let mut pacer = pacing::Pacer::new(options.fps, origin.elapsed());
     let mut clock = pacing::ShaderClock::default();
 
+    // Opens the GPU and draws one frame, so that the window never shows up blank.
+    let open = |clock: &mut pacing::ShaderClock| {
+        let start = Instant::now();
+        let mut gpu = gpu::Gpu::new(&setup)?;
+        gpu.render(&gpu::Inputs {
+            mouse: mouse_in(&rect),
+            time: clock.tick(origin.elapsed(), options.speed),
+        })?;
+        println!("gpu: {}, ready in {:?}", gpu.adapter, start.elapsed());
+        post(MSG_GPU_READY);
+        Ok::<_, String>(gpu)
+    };
+    let mut gpu = Some(open(&mut clock)?);
+
     while !shared.quit.load(Ordering::Acquire) {
         if shared.paused.load(Ordering::Acquire) {
             clock.pause();
-            // No timeout: while paused this thread does not wake up at all.
-            unsafe { WaitForSingleObject(*shared.changed, INFINITE) };
+            // Once the GPU is released, this thread does not wake up at all.
+            let limit = match gpu {
+                Some(_) => RELEASE_AFTER.as_millis() as u32,
+                None => INFINITE,
+            };
+            if unsafe { WaitForSingleObject(*shared.changed, limit) } == WAIT_TIMEOUT {
+                gpu = None;
+                println!("gpu released");
+                post(MSG_GPU_RELEASED);
+            }
             pacer.restart(origin.elapsed());
             continue;
         }
+        let gpu = match &mut gpu {
+            Some(gpu) => gpu,
+            None => gpu.insert(open(&mut clock)?),
+        };
 
         let wait = pacer.wait(origin.elapsed());
         if !wait.is_zero() {
@@ -410,25 +454,16 @@ mod tests {
         text[from..from + len].to_string()
     }
 
-    fn assert_valid(source: &str) {
-        let module = naga::front::wgsl::parse_str(source)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    }
-
     #[test]
     fn built_in_shader_is_the_example_from_the_prompt() {
         assert_eq!(prompt_block("wgsl"), BUILT_IN.replace("\r\n", "\n"));
     }
 
     #[test]
-    fn shaders_are_valid() {
-        assert_valid(&prompt_block("wgsl"));
-        assert_valid(include_str!("shaders/present.wgsl"));
+    fn built_in_shaders_compile() {
+        use crate::shader::{ShaderStage, compile};
+        compile(BUILT_IN, ShaderStage::Fragment, "fs_main").unwrap();
+        let vertex = include_str!("shaders/fullscreen.wgsl");
+        compile(vertex, ShaderStage::Vertex, "vs_main").unwrap();
     }
 }

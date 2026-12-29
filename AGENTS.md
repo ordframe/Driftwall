@@ -25,7 +25,8 @@ Run the last three before every commit. `bench/README.md` explains measuring, `d
 | `src/desktop.rs` | Finds the desktop's windows, places ours behind the icons |
 | `src/cover.rs` | Decides whether a window hides the wallpaper |
 | `src/pacing.rs` | Frame timing and shader time, pure logic |
-| `src/gpu.rs` | wgpu setup, wallpaper pass, upscale pass, GPU timing |
+| `src/gpu.rs` | Direct3D 11: device, swap chain, the one render pass, GPU timing |
+| `src/shader.rs` | Checks WGSL and compiles it: naga to HLSL, then FXC to bytecode |
 | `src/stats.rs` | Self-reported memory, CPU and GPU cost |
 | `driftwall.manifest` | Windows compatibility and DPI awareness. Layered child windows fail without it. |
 | `docs/decisions.md` | Why things are the way they are |
@@ -41,9 +42,9 @@ Run the last three before every commit. `bench/README.md` explains measuring, `d
 
 **Efficiency**
 - Render only when a frame is due. Sleep in between, never busy-wait.
-- Render at `renderScale`, then one upscale pass. Skip that pass at 1.0.
+- Render at `renderScale` into a swap chain of that size. The desktop compositor scales it up, there is no upscale pass of our own.
 - Pause a covered monitor. Pause everything when locked or the display is off, optionally on battery.
-- While paused, submit no GPU work and wake only for events or a slow safety check. Shader time stands still.
+- While paused, submit no GPU work and wake only for events or a slow safety check. Shader time stands still. Release the GPU completely after a long pause.
 
 **Safety**
 - No code injection, input hooks, drivers or administrator rights. Read the mouse with `GetCursorPos`, only when rendering.
@@ -53,6 +54,6 @@ Run the last three before every commit. `bench/README.md` explains measuring, `d
 
 ## Rules
 
-- Stack: stable Rust, `x86_64-pc-windows-msvc`, `wgpu` with DirectX 12 only, the `windows` crate. No WebView, .NET or async runtime. Justify every new dependency.
+- Stack: stable Rust, `x86_64-pc-windows-msvc`, Direct3D 11 through the `windows` crate, `naga` for WGSL. Wallpapers stay WGSL, HLSL is never written by hand. No WebView, .NET or async runtime. Justify every new dependency.
 - Record important technical decisions in `docs/decisions.md`.
 - Never write down a number you did not measure.

@@ -48,6 +48,24 @@ Where the memory goes, measured on the same PC:
 
 Most of it is the Direct3D 12 runtime and the graphics driver, not wgpu's setup.
 
+### Comparison, 2026-12-29
+
+Same PC, 2560x1440, one 60-second run each. The first three show the same scene at render scale 0.5.
+
+| | Private memory, average | Committed, maximum | CPU, share of one core | GPU, busy time |
+|---|---|---|---|---|
+| Driftwall | 46.2 MB | 67.0 MB | 1.4% | 1.32% |
+| frame-rust 3.7.0, web page | 36.4 MB | 169.6 MB | 7.7% | 1.54% |
+| Lively 2.2.1.0, web page | 223.0 MB | 347.3 MB | 8.9% | 1.68% |
+| frame-rust 3.7.0, built-in color shader, **different scene** | 44.3 MB | 69.8 MB | 1.2% | 0.52% |
+
+How to read this:
+
+- Against web wallpapers Driftwall needs about a fifth of the CPU time. frame-rust still shows less private memory, because it hands pages back to Windows. Its committed memory is 2.5 times as high.
+- Against frame-rust's own native renderer there is no real difference in memory and CPU. That run drew about 24 instead of 30 frames per second and a simpler picture, so its GPU value is not comparable.
+- frame-rust was started with its `frame-tools` program, without its tray manager. The web run used `--no-pause`, because a first run was paused by a window and had to be thrown away. Lively ran complete, with its window closed.
+- Drawing for the web runs is limited to 30 fps by the page. The real rate was not measured.
+
 ## Comparing with Lively Wallpaper and frame-rust
 
 Use the same scene, resolution and frame rate for all three. `slow-tide-web/index.html` is the Driftwall example shader as a web page, with the same math, 30 fps and render scale 0.5. Both programs can play web pages. Neither runs WGSL files, so this compares complete programs and not only their renderers.
@@ -76,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File bench\measure.ps1 -Name driftwall -Labe
 
 ### Lively Wallpaper
 
-1. Add `bench\slow-tide-web\index.html` to the library and set it on the primary monitor only.
+1. Add `bench\slow-tide-web\index.html` to the library in its window (the command line only accepts project folders) and set it on the primary monitor only.
 2. Close the Lively window. It keeps running in the tray.
 3. Measure. The web player and its browser processes are children of `Lively.exe` and are counted.
 
@@ -86,20 +104,22 @@ powershell -ExecutionPolicy Bypass -File bench\measure.ps1 -Name Lively -Label l
 
 ### frame-rust
 
-1. Add the same page as a web wallpaper on the primary monitor only, with a limit of 30 fps.
-2. Close its window. According to its README that frees the interface.
-3. Look up the process name, then measure with that name.
+Its `frame-tools.exe` starts a wallpaper without the interface. Put `index.html` in a folder together with this `project.json`:
 
-```powershell
-Get-Process *frame* | Select-Object ProcessName, Id
+```json
+{"type":"web","file":"index.html","title":"Slow Tide benchmark"}
 ```
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File bench\measure.ps1 -Name frame-rust -Label frame-rust-visible
+bin\frame-tools.exe run-wallpaper <folder> --monitor \\.\DISPLAY1 --fps 30 --no-tray --mute --seconds 150
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File bench\measure.ps1 -Name frame-tools -Label frame-rust-web
 ```
 
 ### Check before trusting a result
 
 - The summary lists the process names. For a web wallpaper there must be browser processes such as `msedgewebview2.exe` or `CefSharp.BrowserSubprocess.exe`. If they are missing, they were started by another process: pass their ids with `-Id` as well.
-- "GPU, busy time" must be above zero. Otherwise the program was paused.
+- "GPU, busy time" must be above zero in every row of the CSV. Otherwise the program was paused for a while and the averages look too good. The script warns about this.
 - For the paused case, maximize a window on the primary monitor and measure again.

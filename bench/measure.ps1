@@ -179,6 +179,11 @@ if ($previous.Unreadable) {
     Write-Warning "$($previous.Unreadable) processes could not be read. CPU is too low."
 }
 
+$idle = @($rows | Where-Object { $_.gpu_percent -eq 0 }).Count
+if ($idle) {
+    Write-Warning "No GPU work in $idle of $($rows.Count) samples. The wallpaper was probably paused, so do not use this run as 'visible'."
+}
+
 [void](New-Item -ItemType Directory -Force $OutDir)
 $file = Join-Path $OutDir ('{0}-{1:yyyyMMdd-HHmmss}.csv' -f $Label, (Get-Date))
 $lines = $rows | ConvertTo-Csv -NoTypeInformation

@@ -31,6 +31,16 @@ pub struct Memory {
     committed: u64,
 }
 
+impl Memory {
+    pub fn in_use_mb(self) -> f64 {
+        self.in_use as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn committed_mb(self) -> f64 {
+        self.committed as f64 / (1024.0 * 1024.0)
+    }
+}
+
 /// Needs Windows 10 22H2 or later; `None` on older versions.
 pub fn memory() -> Option<Memory> {
     let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();

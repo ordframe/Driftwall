@@ -17,6 +17,22 @@ The cost of the desktop compositor (`dwm.exe`) is not included for any program.
 
 ## Results
 
+### Milestone 2, 2026-12-29
+
+Same PC, 2560x1440, 30 fps, desktop covered, "visible" measured with `--no-pause`. 8 seconds warm-up, one 55-second run each.
+
+| | Slow Tide, scale 0.5 | Quiet Snow, scale 0.75 |
+|---|---|---|
+| Private memory, average | 17.2 MB | 17.5 MB |
+| Committed memory, maximum | 25.9 MB | 26.5 MB |
+| CPU, share of one core | 0.73% | 0.70% |
+| GPU, busy time | 0.51% | 4.23% |
+| Graphics memory | 10.3 MB | 19.8 MB |
+| GPU time per frame, median | 0.05 ms | 1.28 ms |
+
+- The background process with a desktop that was covered from the start: 1.3 MB in use, 1.9 MB committed (one reading of `driftwall status`).
+- `driftwall check` showed 0.51 ms for Quiet Snow, less than here. It keeps the GPU busy, so the GPU runs at a higher clock. In another short run at a lower clock the same picture took 2.27 ms.
+
 ### Direct3D 11, 2026-12-29
 
 Same PC, scene and settings as milestone 1 below. The desktop was covered, "visible" was measured with `--no-pause`.
@@ -103,7 +119,7 @@ For every run:
 In one terminal:
 
 ```powershell
-target\release\driftwall.exe --seconds 150
+target\release\driftwall.exe run wallpapers\slow-tide --seconds 150
 ```
 
 In a second one:

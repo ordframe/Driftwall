@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "name": "Slow Tide",
+  "author": "Ordframe",
+  "fps": 30,
+  "renderScale": 0.5,
+  "speed": 1.0,
+  "colors": ["#071326", "#14506B", "#6FC3B2"]
+}

@@ -1,450 +1,364 @@
-//! Milestone 1: one built-in shader behind the desktop icons of the primary monitor.
-//!
-//! The main thread owns the window and decides when to pause. A second thread
-//! owns the GPU. Our window is a child of Explorer's, which ties the input
-//! queues of both threads together, so the main thread must never block.
+//! The command line. The wallpaper itself runs in `app`.
 
+mod app;
 mod cover;
 mod desktop;
 mod gpu;
+mod loader;
 mod pacing;
+mod pipe;
+mod rules;
 mod shader;
+mod state;
 mod stats;
+mod wallpaper;
 
-use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::*;
-use windows::Win32::System::Console::SetConsoleCtrlHandler;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, Owned, w};
+use serde_json::{Value, json};
+use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
-use cover::Rect;
+use loader::Scene;
+use wallpaper::Problem;
 
-const COLORS: [u32; 3] = [0x071326, 0x14506B, 0x6FC3B2];
+const HELP: &str = "\
+Driftwall, a live wallpaper engine
 
-const MSG_GPU_READY: u32 = WM_APP;
-const MSG_CHECK_COVER: u32 = WM_APP + 1;
-const MSG_STOP: u32 = WM_APP + 2;
-const MSG_GPU_RELEASED: u32 = WM_APP + 3;
-const TIMER_SAFETY: usize = 1;
-const TIMER_SETTLE: usize = 2;
-const TIMER_END: usize = 3;
+driftwall run [folder]        start in the background
+driftwall set <folder>        check a wallpaper, then use it
+driftwall check <folder>      validate it and measure its GPU cost
+driftwall pause | resume | stop
+driftwall status              wallpaper, state, fps, memory, GPU time
 
-/// A pause this long is probably a game or a film. Then the GPU is released
-/// completely, which gives back nearly all memory. Shorter pauses keep it,
-/// because starting it again takes a moment.
-const RELEASE_AFTER: Duration = Duration::from_secs(30);
+Options
+  --json                      machine-readable output, for all commands except run --here
+  --here                      run in this terminal and print the cost at the end
+  --seconds N                 like --here, stop after N seconds
+  --no-pause                  like --here, keep drawing while covered (for measuring)";
 
-/// Target for callbacks that Windows gives no user pointer.
-static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Hidden command of the background process.
+const BACKGROUND: &str = "background";
+/// Above this a wallpaper is noticeable on weak PCs.
+const SLOW_MS: f32 = 2.0;
 
-struct Options {
-    fps: u32,
-    scale: f32,
-    speed: f64,
-    seconds: Option<u32>,
-    /// Keep rendering while covered. Only for measuring.
-    no_pause: bool,
-    /// Measure GPU time per frame. Off by default, because it costs a little itself.
-    gpu_time: bool,
+struct Args {
+    command: String,
+    folder: Option<PathBuf>,
+    json: bool,
+    here: bool,
+    options: app::Options,
 }
 
-fn options() -> Result<Options, String> {
-    let mut o = Options {
-        fps: 30,
-        scale: 0.5,
-        speed: 1.0,
-        seconds: None,
-        no_pause: false,
-        gpu_time: false,
+fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
+    let mut a = Args {
+        command: String::new(),
+        folder: None,
+        json: false,
+        here: false,
+        options: app::Options::default(),
     };
-    let mut args = std::env::args().skip(1);
-    while let Some(name) = args.next() {
-        match name.as_str() {
-            "--no-pause" => {
-                o.no_pause = true;
-                continue;
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--json") => a.json = true,
+            Some("--here") => a.here = true,
+            Some("--no-pause") => (a.here, a.options.no_pause) = (true, true),
+            Some("--seconds") => {
+                let seconds = args
+                    .next()
+                    .and_then(|v| v.to_str()?.parse().ok())
+                    .filter(|s| (1..=86_400).contains(s));
+                a.options.seconds =
+                    Some(seconds.ok_or("--seconds needs a number from 1 to 86400")?);
+                a.here = true;
             }
-            "--gpu-time" => {
-                o.gpu_time = true;
-                continue;
+            Some("--help" | "-h" | "/?") => a.command = "help".into(),
+            Some(option) if option.starts_with("--") => {
+                return Err(format!("unknown option {option}"));
             }
-            _ => {}
-        }
-        let value = args.next().ok_or(format!("{name} needs a value"))?;
-        let bad = || format!("{value} is not a valid value for {name}");
-        match name.as_str() {
-            "--fps" => o.fps = value.parse().map_err(|_| bad())?,
-            "--scale" => o.scale = value.parse().map_err(|_| bad())?,
-            "--seconds" => o.seconds = Some(value.parse().map_err(|_| bad())?),
-            _ => return Err(format!("unknown option {name}")),
+            Some(command) if a.command.is_empty() => a.command = command.into(),
+            _ if a.folder.is_none() => a.folder = Some(arg.into()),
+            _ => return Err("too many arguments. Put a path with spaces in quotes".into()),
         }
     }
-    if !(10..=60).contains(&o.fps) {
-        return Err("--fps must be 10 to 60".into());
+    if a.command.is_empty() {
+        a.command = if a.here { "run" } else { "help" }.into();
     }
-    if !(0.25..=1.0).contains(&o.scale) {
-        return Err("--scale must be 0.25 to 1.0".into());
+    let takes_folder = ["run", "set", "check", BACKGROUND].contains(&a.command.as_str());
+    if a.folder.is_some() && !takes_folder {
+        return Err(format!("{} takes no folder", a.command));
     }
-    if o.seconds.is_some_and(|s| s == 0 || s > 86_400) {
-        return Err("--seconds must be 1 to 86400".into());
+    if a.here && a.command != "run" {
+        return Err("--here, --seconds and --no-pause only work with run".into());
     }
-    Ok(o)
-}
-
-/// State shared by both threads.
-struct Shared {
-    paused: AtomicBool,
-    quit: AtomicBool,
-    /// Auto-reset event: `paused` or `quit` changed.
-    changed: Owned<HANDLE>,
-    frames: AtomicU64,
-    gpu_ms: Mutex<Vec<f32>>,
-    error: Mutex<Option<String>>,
-}
-
-// SAFETY: the event handle may be used from any thread.
-unsafe impl Send for Shared {}
-unsafe impl Sync for Shared {}
-
-impl Shared {
-    fn set(&self, flag: &AtomicBool, value: bool) {
-        flag.store(value, Ordering::Release);
-        let _ = unsafe { SetEvent(*self.changed) };
-    }
+    Ok(a)
 }
 
 fn main() -> ExitCode {
-    match options().and_then(run) {
-        Ok(()) => ExitCode::SUCCESS,
+    // The helper gets untrusted input and nothing else.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == loader::COMMAND)
+    {
+        return loader::helper();
+    }
+    let args = match parse(std::env::args_os().skip(1)) {
+        Ok(args) => args,
         Err(e) => {
-            eprintln!("driftwall: {e}");
-            ExitCode::FAILURE
+            eprintln!("driftwall: {e}\n\n{HELP}");
+            return ExitCode::from(2);
         }
-    }
-}
-
-fn run(options: Options) -> Result<(), String> {
-    let step = |what: &'static str| move |e: windows::core::Error| format!("{what}: {e}");
-    let monitor = desktop::primary_monitor().map_err(step("cannot read the primary monitor"))?;
-    let layout = desktop::detect().map_err(step("cannot find the desktop window"))?;
-    let hwnd = create_window(&layout).map_err(step("cannot create the wallpaper window"))?;
-    WINDOW.store(hwnd.0 as isize, Ordering::Release);
-    println!(
-        "desktop: {}, {}x{}, {} fps, render scale {}",
-        layout.name(),
-        monitor.rect.width(),
-        monitor.rect.height(),
-        options.fps,
-        options.scale
-    );
-
-    let shared = Arc::new(Shared {
-        paused: AtomicBool::new(true),
-        quit: AtomicBool::new(false),
-        changed: unsafe {
-            Owned::new(
-                CreateEventW(None, false, false, None).map_err(step("cannot create an event"))?,
-            )
-        },
-        frames: AtomicU64::new(0),
-        gpu_ms: Mutex::default(),
-        error: Mutex::default(),
-    });
-
-    let (seconds, no_pause) = (options.seconds, options.no_pause);
-    let renderer = {
-        let shared = shared.clone();
-        let window = hwnd.0 as isize;
-        std::thread::spawn(move || {
-            if let Err(e) = render_loop(&shared, window, &options) {
-                *shared.error.lock().unwrap() = Some(e);
-                post(MSG_STOP);
-            }
-        })
     };
+    let json = args.json;
+    let answer = match execute(args) {
+        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Some(answer)) => answer,
+        Err(e) => json!({ "ok": false, "error": e }),
+    };
+    let ok = answer["ok"] == true;
+    let text = if json {
+        format!("{answer:#}")
+    } else {
+        describe(&answer)
+    };
+    if ok || json {
+        println!("{text}");
+    } else {
+        eprintln!("{text}");
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
 
-    let hooks = watch_windows();
-    let _ = unsafe { SetConsoleCtrlHandler(Some(on_console_stop), true) };
-
-    let mut recorder = stats::Recorder::new(true);
-    let mut running = false;
-    let mut msg = MSG::default();
-    // GetMessage returns 0 for WM_QUIT and -1 for errors; both end the loop.
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        match (msg.message, msg.wParam.0) {
-            (MSG_GPU_READY, _) => {
-                desktop::place(hwnd, &layout, &monitor.rect)
-                    .map_err(step("cannot place the wallpaper window"))?;
-                if running {
-                    continue;
-                }
-                running = true;
-                recorder = stats::Recorder::new(true);
-                unsafe {
-                    // The tolerance lets Windows combine this wake-up with others.
-                    SetCoalescableTimer(Some(hwnd), TIMER_SAFETY, 1000, None, 250);
-                    if let Some(s) = seconds {
-                        SetTimer(Some(hwnd), TIMER_END, s * 1000, None);
-                    }
-                }
-                post(MSG_CHECK_COVER);
-            }
-            // Without a surface the window would be blank. Show the normal wallpaper.
-            (MSG_GPU_RELEASED, _) => {
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            }
-            (MSG_STOP, _) | (WM_TIMER, TIMER_END) => break,
-            (MSG_CHECK_COVER, _) if running => {
-                // Animations finish shortly after the event, so look twice.
-                unsafe { SetTimer(Some(hwnd), TIMER_SETTLE, 300, None) };
-                let covered = !no_pause && cover::monitor_is_covered(&monitor);
-                apply_cover(&shared, covered, &mut recorder);
-            }
-            (WM_TIMER, id) if running => {
-                if id == TIMER_SETTLE {
-                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_SETTLE) };
-                }
-                let covered = !no_pause && cover::monitor_is_covered(&monitor);
-                apply_cover(&shared, covered, &mut recorder);
-            }
-            _ => unsafe {
-                DispatchMessageW(&msg);
-            },
+/// Returns the answer to print, or `None` when everything is already said.
+fn execute(args: Args) -> Result<Option<Value>, String> {
+    let folder = args
+        .folder
+        .as_deref()
+        .map(wallpaper::local_folder)
+        .transpose()?;
+    let needs_folder = || {
+        folder
+            .clone()
+            .ok_or(format!("{} needs the folder of a wallpaper", args.command))
+    };
+    match args.command.as_str() {
+        "help" => {
+            println!("{HELP}");
+            Ok(None)
         }
-    }
-
-    // Last sample first: afterwards the GPU memory is already released.
-    let paused = shared.paused.load(Ordering::Acquire);
-    record(&shared, &mut recorder, paused);
-
-    // The surface must be gone before its window.
-    shared.set(&shared.quit, true);
-    let _ = renderer.join();
-    for hook in hooks {
-        let _ = unsafe { UnhookWinEvent(hook) };
-    }
-    let _ = unsafe { DestroyWindow(hwnd) };
-    desktop::repaint(&layout);
-
-    if let Some(e) = shared.error.lock().unwrap().take() {
-        return Err(e);
-    }
-    println!("visible: {}", recorder.visible);
-    println!("paused:  {}", recorder.paused);
-    Ok(())
-}
-
-fn record(shared: &Shared, recorder: &mut stats::Recorder, paused: bool) {
-    let frames = shared.frames.swap(0, Ordering::Relaxed);
-    let gpu_ms = std::mem::take(&mut *shared.gpu_ms.lock().unwrap());
-    recorder.update(frames, gpu_ms, paused);
-}
-
-fn apply_cover(shared: &Shared, covered: bool, recorder: &mut stats::Recorder) {
-    let was = shared.paused.load(Ordering::Acquire);
-    record(shared, recorder, covered);
-    if covered != was {
-        println!("{}", if covered { "paused" } else { "running" });
-        shared.set(&shared.paused, covered);
-    }
-}
-
-fn create_window(layout: &desktop::Layout) -> windows::core::Result<HWND> {
-    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        match msg {
-            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-            WM_ERASEBKGND => LRESULT(1),
-            // Also arrives when Explorer goes away and takes its children along.
-            WM_DESTROY => unsafe {
-                PostQuitMessage(0);
-                LRESULT(0)
-            },
-            _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
-        }
-    }
-
-    unsafe {
-        let instance = HINSTANCE::from(GetModuleHandleW(None)?);
-        let class = w!("DriftwallWallpaper");
-        RegisterClassExW(&WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(proc),
-            hInstance: instance,
-            lpszClassName: class,
+        BACKGROUND => app::run(app::Options {
+            folder,
             ..Default::default()
-        });
-        let hwnd = CreateWindowExW(
-            // A raised desktop has no surface of its own: its children must be layered.
-            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
-            class,
-            w!("Driftwall"),
-            WS_CHILD | WS_CLIPSIBLINGS,
-            0,
-            0,
-            0,
-            0,
-            Some(layout.parent()),
-            None,
-            Some(instance),
-            None,
-        )?;
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
-        Ok(hwnd)
-    }
-}
-
-fn post(message: u32) {
-    let hwnd = HWND(WINDOW.load(Ordering::Acquire) as *mut _);
-    let _ = unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) };
-}
-
-unsafe extern "system" fn on_console_stop(_: u32) -> BOOL {
-    post(MSG_STOP);
-    // Closing the console ends the process when this returns; leave time to clean up.
-    std::thread::sleep(Duration::from_millis(500));
-    BOOL::from(true)
-}
-
-/// Out-of-context notifications about other windows. Nothing is injected anywhere.
-fn watch_windows() -> Vec<HWINEVENTHOOK> {
-    unsafe extern "system" fn changed(
-        _: HWINEVENTHOOK,
-        _: u32,
-        _: HWND,
-        object: i32,
-        _: i32,
-        _: u32,
-        _: u32,
-    ) {
-        if object == OBJID_WINDOW.0 {
-            post(MSG_CHECK_COVER);
+        })
+        .map(|()| None),
+        "run" if args.here => app::run(app::Options {
+            folder,
+            report: true,
+            ..args.options
+        })
+        .map(|()| None),
+        "run" => match (pipe::ask(&pipe::command("status"))?, folder) {
+            (None, folder) => start(folder.as_deref()).map(Some),
+            (Some(_), Some(folder)) => set(&folder).map(Some),
+            (Some(status), None) => Ok(Some(status)),
+        },
+        "check" => Ok(Some(check(&needs_folder()?).0)),
+        "set" => set(&needs_folder()?).map(Some),
+        name @ ("pause" | "resume" | "stop" | "status") => {
+            let answer = pipe::ask(&pipe::command(name))?;
+            let mut answer =
+                answer.ok_or("Driftwall is not running. Start it with driftwall run")?;
+            if name == "stop" {
+                wait_for_end()?;
+            }
+            if name != "status" {
+                let done = match name {
+                    "pause" => "Paused.",
+                    "resume" => "Resumed.",
+                    _ => "Stopped.",
+                };
+                answer["message"] = done.into();
+            }
+            Ok(Some(answer))
         }
+        name => Err(format!("unknown command {name}\n\n{HELP}")),
     }
-
-    [
-        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-        (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
-        (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-    ]
-    .into_iter()
-    .map(|(first, last)| unsafe {
-        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        SetWinEventHook(first, last, None, Some(changed), 0, 0, flags)
-    })
-    .filter(|hook| !hook.is_invalid())
-    .collect()
 }
 
-fn render_loop(shared: &Shared, window: isize, options: &Options) -> Result<(), String> {
+/// Validates a wallpaper and measures it on the primary monitor's GPU.
+fn check(folder: &Path) -> (Value, bool) {
+    let scene = match loader::load(folder) {
+        Ok(scene) => scene,
+        Err(problems) => {
+            let list: Vec<_> = problems.iter().map(Problem::to_json).collect();
+            return (json!({ "ok": false, "problems": list }), false);
+        }
+    };
+    let mut answer = json!({ "ok": true, "wallpaper": scene.settings.name });
+    match measure(&scene) {
+        Ok((ms, [width, height], adapter)) => {
+            answer["gpu_ms"] = ms.into();
+            answer["render_size"] = json!([width, height]);
+            answer["gpu"] = adapter.into();
+            if ms > SLOW_MS {
+                answer["warning"] = format!(
+                    "{ms:.1} ms per frame is a lot. Lower renderScale, or use fewer loop iterations and noise calls."
+                )
+                .into();
+            }
+        }
+        Err(e) => answer["warning"] = format!("The GPU cost was not measured: {e}").into(),
+    }
+    (answer, true)
+}
+
+fn measure(scene: &Scene) -> Result<(f32, [u32; 2], String), String> {
     let monitor = desktop::primary_monitor().map_err(|e| e.to_string())?;
-    let rect = monitor.rect;
-    let setup = gpu::Setup {
-        window: HWND(window as *mut _),
-        monitor: monitor.handle,
-        size: [rect.width() as u32, rect.height() as u32],
-        scale: options.scale,
-        colors: COLORS,
-        gpu_time: options.gpu_time,
-    };
-    let timer = unsafe {
-        CreateWaitableTimerExW(
-            None,
-            None,
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            TIMER_ALL_ACCESS.0,
-        )
-        .map(|h| Owned::new(h))
-    }
-    .map_err(|e| format!("cannot create a timer: {e}"))?;
-
-    let origin = Instant::now();
-    let mut pacer = pacing::Pacer::new(options.fps, origin.elapsed());
-    let mut clock = pacing::ShaderClock::default();
-
-    // Opens the GPU and draws one frame, so that the window never shows up blank.
-    let open = |clock: &mut pacing::ShaderClock| {
-        let start = Instant::now();
-        let mut gpu = gpu::Gpu::new(&setup)?;
-        gpu.render(&gpu::Inputs {
-            mouse: mouse_in(&rect),
-            time: clock.tick(origin.elapsed(), options.speed),
-        })?;
-        println!("gpu: {}, ready in {:?}", gpu.adapter, start.elapsed());
-        post(MSG_GPU_READY);
-        Ok::<_, String>(gpu)
-    };
-    let mut gpu = Some(open(&mut clock)?);
-
-    while !shared.quit.load(Ordering::Acquire) {
-        if shared.paused.load(Ordering::Acquire) {
-            clock.pause();
-            // Once the GPU is released, this thread does not wake up at all.
-            let limit = match gpu {
-                Some(_) => RELEASE_AFTER.as_millis() as u32,
-                None => INFINITE,
-            };
-            if unsafe { WaitForSingleObject(*shared.changed, limit) } == WAIT_TIMEOUT {
-                gpu = None;
-                println!("gpu released");
-                post(MSG_GPU_RELEASED);
-            }
-            pacer.restart(origin.elapsed());
-            continue;
-        }
-        let gpu = match &mut gpu {
-            Some(gpu) => gpu,
-            None => gpu.insert(open(&mut clock)?),
-        };
-
-        let wait = pacer.wait(origin.elapsed());
-        if !wait.is_zero() {
-            // Negative means relative, in units of 100 ns.
-            let due = -(wait.as_nanos() as i64 / 100).max(1);
-            unsafe {
-                SetWaitableTimer(*timer, &due, 0, None, None, false)
-                    .map_err(|e| format!("cannot start the timer: {e}"))?;
-                WaitForMultipleObjects(&[*shared.changed, *timer], false, INFINITE);
-            }
-            continue;
-        }
-
-        let now = origin.elapsed();
-        pacer.frame_started(now);
-        let inputs = gpu::Inputs {
-            mouse: mouse_in(&rect),
-            time: clock.tick(now, options.speed),
-        };
-        if let Some(ms) = gpu.render(&inputs)? {
-            shared.gpu_ms.lock().unwrap().push(ms);
-        }
-        shared.frames.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(())
+    let size = [monitor.rect.width() as u32, monitor.rect.height() as u32];
+    let mut gpu = gpu::Gpu::new(gpu::Output::Texture, monitor.handle, size, scene)?;
+    let ms = gpu.measure(120)?;
+    Ok((ms, gpu.size, gpu.adapter.clone()))
 }
 
-fn mouse_in(rect: &Rect) -> [f32; 2] {
-    let mut p = POINT::default();
-    if unsafe { GetCursorPos(&mut p) }.is_err() {
-        return [0.5, 0.5];
+fn set(folder: &Path) -> Result<Value, String> {
+    let (mut result, good) = check(folder);
+    if !good {
+        return Ok(result);
     }
-    let part = |v: i32, start: i32, size: i32| ((v - start) as f32 / size as f32).clamp(0.0, 1.0);
-    [
-        part(p.x, rect.left, rect.width()),
-        part(p.y, rect.top, rect.height()),
-    ]
+    let question = json!({ "command": "set", "folder": folder });
+    let answer = match pipe::ask(&question)? {
+        Some(answer) => answer,
+        None => start(Some(folder))?,
+    };
+    if answer["ok"] != true {
+        return Ok(answer);
+    }
+    result["note"] = answer["note"].clone();
+    result["message"] = "It is your wallpaper now.".into();
+    Ok(result)
+}
+
+/// Starts the background process and waits until its wallpaper is loaded.
+fn start(folder: Option<&Path>) -> Result<Value, String> {
+    let failed = |e: std::io::Error| format!("cannot start the background process: {e}");
+    let exe = std::env::current_exe().map_err(failed)?;
+    // Otherwise the background process would keep the caller's pipes open, and
+    // something like `$x = driftwall run` would wait forever.
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        let _ =
+            unsafe { SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
+    }
+    let mut command = Command::new(&exe);
+    command
+        .arg(BACKGROUND)
+        .args(folder)
+        // Its working folder cannot be deleted, so it must not be the user's.
+        .current_dir(exe.parent().unwrap_or(Path::new("C:\\")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(state::log().map_or(Stdio::null(), Stdio::from))
+        .creation_flags(DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0);
+    let mut child = command.spawn().map_err(failed)?;
+
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+        if ended(&mut child) {
+            return Err(format!(
+                "the background process ended: {}",
+                state::log_tail()
+            ));
+        }
+        if let Some(status) = pipe::ask(&pipe::command("status"))?
+            && status["state"] != "starting"
+        {
+            let mut status = status;
+            status["message"] = "Driftwall runs in the background.".into();
+            return Ok(status);
+        }
+    }
+    Err("the background process did not become ready within 20 seconds".into())
+}
+
+fn ended(child: &mut Child) -> bool {
+    !matches!(child.try_wait(), Ok(None))
+}
+
+fn wait_for_end() -> Result<(), String> {
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(50));
+        if pipe::ask(&pipe::command("status")).ok().flatten().is_none() {
+            return Ok(());
+        }
+    }
+    Err("the background process did not stop within 5 seconds".into())
+}
+
+/// The same answer for people.
+fn describe(answer: &Value) -> String {
+    let mut lines = Vec::new();
+    let text = |key: &str| answer[key].as_str().map(str::to_string);
+    if let Some(list) = answer["problems"].as_array() {
+        lines.extend(list.iter().map(|p| Problem::from_json(p).to_string()));
+    }
+    if let Some(e) = text("error") {
+        lines.push(format!("driftwall: {e}"));
+    }
+    if let Some(name) = text("wallpaper") {
+        let folder = text("folder").map_or(String::new(), |f| format!(" ({f})"));
+        lines.push(format!("wallpaper  {name}{folder}"));
+    }
+    if let Some(state) = text("state") {
+        lines.push(format!("state      {state}"));
+        lines.push(format!(
+            "fps        {:.1}",
+            answer["fps"].as_f64().unwrap_or(0.0)
+        ));
+    }
+    if let (Some(used), Some(committed)) = (
+        answer["memory_mb"].as_f64(),
+        answer["committed_mb"].as_f64(),
+    ) {
+        lines.push(format!(
+            "memory     {used:.1} MB in use, {committed:.1} MB committed"
+        ));
+    }
+    if let Some(ms) = answer["gpu_ms"].as_f64() {
+        let size = match answer["render_size"].as_array().map(Vec::as_slice) {
+            Some([w, h]) => format!(" at {w}x{h}"),
+            _ => String::new(),
+        };
+        let gpu = text("gpu").map_or(String::new(), |g| format!(" on {g}"));
+        lines.push(format!("gpu time   {ms:.2} ms per frame{size}{gpu}"));
+    }
+    for key in ["warning", "note"] {
+        lines.extend(text(key).map(|t| format!("{key}: {t}")));
+    }
+    lines.extend(text("message"));
+    let mut all = lines.join("\n");
+    // Names and paths come from outside. Keep control codes out of the terminal.
+    all.retain(|c| c == '\n' || !c.is_control());
+    all
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     const PROMPT: &str = include_str!("../wallpapers/AGENTS.md");
-    const BUILT_IN: &str = include_str!("shaders/slow_tide.wgsl");
 
     fn prompt_block(language: &str) -> String {
         let text = PROMPT.replace("\r\n", "\n");
@@ -455,15 +369,44 @@ mod tests {
     }
 
     #[test]
-    fn built_in_shader_is_the_example_from_the_prompt() {
-        assert_eq!(prompt_block("wgsl"), BUILT_IN.replace("\r\n", "\n"));
+    fn the_example_from_the_prompt_is_the_built_in_wallpaper() {
+        let built_in = wallpaper::Source::built_in();
+        assert_eq!(prompt_block("wgsl"), built_in.wgsl.replace("\r\n", "\n"));
+        let mut prompt = wallpaper::Settings::parse(&prompt_block("json")).unwrap();
+        prompt.author = "Ordframe".into();
+        assert_eq!(prompt, wallpaper::Settings::parse(&built_in.json).unwrap());
+    }
+
+    fn args(line: &str) -> Result<Args, String> {
+        parse(line.split_whitespace().map(Into::into))
     }
 
     #[test]
-    fn built_in_shaders_compile() {
-        use crate::shader::{ShaderStage, compile};
-        compile(BUILT_IN, ShaderStage::Fragment, "fs_main").unwrap();
-        let vertex = include_str!("shaders/fullscreen.wgsl");
-        compile(vertex, ShaderStage::Vertex, "vs_main").unwrap();
+    fn commands_are_parsed() {
+        let a = args("check --json some/folder").unwrap();
+        assert!(a.command == "check" && a.json && a.folder.is_some());
+        let a = args("--seconds 5").unwrap();
+        assert!(a.command == "run" && a.here && a.options.seconds == Some(5));
+        assert_eq!(args("").unwrap().command, "help");
+    }
+
+    #[test]
+    fn wrong_arguments_are_refused() {
+        for line in [
+            "run --seconds",
+            "run --seconds 0",
+            "stop x",
+            "set a b",
+            "--what",
+            "set a --here",
+        ] {
+            assert!(args(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn output_contains_no_control_codes() {
+        let text = describe(&json!({ "ok": true, "wallpaper": "a\u{1b}[2J" }));
+        assert!(!text.contains('\u{1b}'));
     }
 }

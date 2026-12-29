@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "name": "Slow Aurora",
+  "author": "Ordframe",
+  "fps": 30,
+  "renderScale": 0.5,
+  "speed": 1.0,
+  "colors": ["#070B1C", "#2FB48C", "#7450C8"]
+}

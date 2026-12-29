@@ -46,6 +46,8 @@ pub struct ShaderClock {
 impl ShaderClock {
     /// Longest step a single frame may add, so a stall never shows as a jump.
     const MAX_STEP: f64 = 0.1;
+    /// Up to here the steps of the 32-bit float are at most 2 ms.
+    const LONG: f64 = 4.0 * 3600.0;
 
     pub fn tick(&mut self, now: Duration, speed: f64) -> f32 {
         if let Some(last) = self.last {
@@ -54,6 +56,15 @@ impl ShaderClock {
         }
         self.last = Some(now);
         self.seconds as f32
+    }
+
+    /// Starts again at zero after many hours. The shader gets a 32-bit float whose
+    /// steps grow with its value, and after days motion would become uneven. Only
+    /// call this while nobody can see the wallpaper, because the picture jumps.
+    pub fn rewind_if_long(&mut self) {
+        if self.seconds > Self::LONG {
+            self.seconds = 0.0;
+        }
     }
 
     /// The next tick after a pause adds no time.
@@ -103,6 +114,20 @@ mod tests {
         c.pause();
         assert_eq!(c.tick(ms(60_000), 1.0), before);
         assert!((c.tick(ms(60_050), 1.0) - before - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn time_starts_again_only_after_many_hours() {
+        let after = |seconds| {
+            let mut c = ShaderClock {
+                seconds,
+                last: None,
+            };
+            c.rewind_if_long();
+            c.seconds
+        };
+        assert_eq!(after(3600.0), 3600.0);
+        assert_eq!(after(20_000.0), 0.0);
     }
 
     #[test]

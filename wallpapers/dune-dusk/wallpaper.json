@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "name": "Dune Dusk",
+  "author": "Ordframe",
+  "fps": 30,
+  "renderScale": 0.5,
+  "speed": 1.0,
+  "colors": ["#23152E", "#B4573A", "#F0BE84"]
+}

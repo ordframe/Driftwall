@@ -2,6 +2,30 @@
 
 Newest first. Each entry says what was decided and why.
 
+## 2026-12-29: Milestone 2, wallpapers from files
+
+**A helper process compiles.** Parsing and compiling foreign text is the riskiest part, and the Windows shader compiler can need seconds and a lot of memory for a small file. The helper is the same program with a hidden command, limited to 10 seconds and 512 MB by a job object. The background process only receives bytecode. That also keeps the compiler out of its memory.
+
+**Loops are played through, not guessed.** Only `for` loops with a constant start, limit and step are accepted. `rules.rs` counts their rounds exactly as the shader would. Everything else is refused with an example of the right form, also `while` and `loop`, although some of them would end. Calls count too: a loop in a function that is called twice counts twice, and calling it inside a loop is a nested loop. For `if`, the more expensive side counts.
+
+**A limit for work per pixel.** Functions that call each other several times grow exponentially without a single loop. So the operations of one pixel are added up, with a limit of 50,000. The examples need 1,000 to 3,000.
+
+**naga's own loop limit is switched off.** After our check it only kept the compiler from optimizing.
+
+**All fields of `wallpaper.json` are required, unknown ones are errors.** That finds typing mistakes, and the format stays free for a later version 2.
+
+**A new wallpaper is on trial for 10 visible seconds.** During that time a file on disk marks it as suspect. If the program or the PC goes down, the file remains, and `run` shows the built-in wallpaper instead. `driftwall set` always tries again, because that is a deliberate choice. A GPU hang marks the wallpaper at any time. A crash without a GPU hang after the trial is not noticed: a mark for the whole run would also remain after every normal shutdown of Windows.
+
+**The last wallpaper is remembered now, not in milestone 3.** The protection above makes no sense without it.
+
+**Shader time starts again after 4 hours, but only while nobody looks.** This closes the open point about 32-bit time without a change to the format. When the desktop was covered for 30 seconds and the time is above 4 hours, it goes back to zero. A desktop that stays visible for days without a pause can still become uneven.
+
+**Commands use a named pipe that only the current user can open.** The pipe is also the lock for "one background process per user". Folders on network drives are refused, because opening them would already be network access.
+
+**GPU time is always measured.** `status` needs it, and with Direct3D 11 it takes only three small queries. The value depends on the GPU clock: `check` keeps the GPU busy and shows less than `status`, where the GPU idles between frames.
+
+**serde_json is a new dependency.** It reads `wallpaper.json` and the messages between the processes. Its error messages contain the line.
+
 ## 2026-12-29: Direct3D 11 instead of wgpu
 
 **Direct3D 11 through the `windows` crate replaces wgpu and Direct3D 12.** The comparison in `bench/README.md` showed that Driftwall was no cheaper than other native wallpaper programs. Most of its memory was the Direct3D 12 runtime. Direct3D 11 needs about a third of the memory and less than half of the CPU and GPU time for the same picture. The price is more code of our own, above all for errors that wgpu used to handle. This replaces the entries about wgpu and its settings below.
@@ -42,4 +66,4 @@ Newest first. Each entry says what was decided and why.
 
 ## Open
 
-**Shader time after long runs.** `time` is a 32-bit float in seconds. After about three days its steps are 1/32 s, after about six days 1/16 s, which is longer than a frame at 30 fps. Motion then becomes uneven. This follows from the format in `wallpapers/AGENTS.md` and needs a decision in milestone 2.
+**Loss of the GPU device.** A driver restart or update still ends the background process. Milestone 3 has to recover from it.

@@ -9,19 +9,26 @@ This file is for people and agents who change the engine. To make a wallpaper, r
 ```text
 cargo build --release                           the real build, slow to link
 cargo build --profile quick                     optimized and quick to link, for trying things out
-cargo run --profile quick -- --seconds 20       run it, then print what it cost
+cargo run --profile quick -- run --seconds 20   run it here, then print what it cost
 cargo test
+cargo test previews -- --ignored                draw all wallpapers to target/preview, needs a GPU
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Run the last three before every commit. `bench/README.md` explains measuring, `docs/manual-tests.md` lists what tests cannot cover.
+Run test, clippy and fmt before every commit. `bench/README.md` explains measuring, `docs/manual-tests.md` lists what tests cannot cover.
 
 ## Structure
 
 | Path | Content |
 |---|---|
-| `src/main.rs` | Options, window thread, render thread |
+| `src/main.rs` | Command line, starts the background process |
+| `src/app.rs` | The running wallpaper: window, render, loader and pipe threads |
+| `src/wallpaper.rs` | Reads a wallpaper folder, checks `wallpaper.json`, the `Problem` type |
+| `src/rules.rs` | The shader rules: interface, loops, work per pixel |
+| `src/loader.rs` | Compiles wallpapers in a helper process with a time and memory limit |
+| `src/pipe.rs` | Named pipe between the commands and the background process |
+| `src/state.rs` | Last wallpaper and the mark for dangerous ones, in `%LOCALAPPDATA%\Driftwall` |
 | `src/desktop.rs` | Finds the desktop's windows, places ours behind the icons |
 | `src/cover.rs` | Decides whether a window hides the wallpaper |
 | `src/pacing.rs` | Frame timing and shader time, pure logic |
@@ -51,6 +58,7 @@ Run the last three before every commit. `bench/README.md` explains measuring, `d
 - No network access, no telemetry.
 - Wallpapers are untrusted: limit file sizes, validate JSON and WGSL, allow only the documented binding and entry point, enforce the loop rules.
 - Never load a wallpaper again automatically after it hung the GPU or crashed the app.
+- The background process never parses or compiles WGSL itself. Only the helper process does.
 
 ## Rules
 

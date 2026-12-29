@@ -4,6 +4,8 @@
 //! desktop compositor stretches it to the monitor while it composes the desktop
 //! anyway. That saves an upscale pass and most of the graphics memory.
 
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -12,24 +14,29 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::core::{Error, Interface};
 
-use crate::shader::{self, ShaderStage};
+use crate::loader::Scene;
 
 /// Size of the `Driftwall` struct in the shader, in 32-bit values.
 const UNIFORMS: usize = 20;
 /// Only some frames are timed, so that measuring stays cheap.
 const TIMED_EVERY: u64 = 15;
 
+/// Not an sRGB format: wallpapers calculate in sRGB values.
+const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+const ONE_SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
+    Count: 1,
+    Quality: 0,
+};
+
 type Fallible<T> = Result<T, String>;
 
-pub struct Setup {
+/// Where the picture goes.
+#[derive(Clone, Copy)]
+pub enum Output {
     /// Must outlive the `Gpu`.
-    pub window: HWND,
-    pub monitor: HMONITOR,
-    /// Size of the monitor in pixels.
-    pub size: [u32; 2],
-    pub scale: f32,
-    pub colors: [u32; 3],
-    pub gpu_time: bool,
+    Window(HWND),
+    /// Only for measuring and tests.
+    Texture,
 }
 
 pub struct Inputs {
@@ -38,13 +45,18 @@ pub struct Inputs {
 }
 
 pub struct Gpu {
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
-    swap_chain: IDXGISwapChain1,
+    /// `None` when drawing to a texture.
+    swap_chain: Option<IDXGISwapChain1>,
     target: Option<ID3D11RenderTargetView>,
     uniforms: ID3D11Buffer,
     values: [f32; UNIFORMS],
-    timer: Option<Timer>,
+    timer: Timer,
     frame: u64,
+    /// Size of the monitor in pixels.
+    monitor: [u32; 2],
+    pub size: [u32; 2],
     pub adapter: String,
 }
 
@@ -87,21 +99,14 @@ fn adapter_of(monitor: HMONITOR) -> windows::core::Result<IDXGIAdapter1> {
 }
 
 impl Gpu {
-    pub fn new(setup: &Setup) -> Fallible<Self> {
-        let adapter = adapter_of(setup.monitor).map_err(step("no GPU found"))?;
-        let size = render_size(setup.size, setup.scale);
-
-        let vertex = shader::compile(
-            include_str!("shaders/fullscreen.wgsl"),
-            ShaderStage::Vertex,
-            "vs_main",
-        )?;
-        let pixel = shader::compile(
-            include_str!("shaders/slow_tide.wgsl"),
-            ShaderStage::Fragment,
-            "fs_main",
-        )?;
-
+    pub fn new(
+        output: Output,
+        handle: HMONITOR,
+        monitor: [u32; 2],
+        scene: &Scene,
+    ) -> Fallible<Self> {
+        let adapter = adapter_of(handle).map_err(step("no GPU found"))?;
+        let size = render_size(monitor, scene.settings.scale);
         unsafe {
             let (mut device, mut context) = (None, None);
             D3D11CreateDevice(
@@ -121,42 +126,14 @@ impl Gpu {
             let device: ID3D11Device = created(device, "GPU device")?;
             let context: ID3D11DeviceContext = created(context, "GPU context")?;
 
-            let dxgi: IDXGIDevice1 = device.cast().map_err(step("no DXGI device"))?;
-            dxgi.SetMaximumFrameLatency(1)
-                .map_err(step("cannot limit the frame queue"))?;
-            let factory: IDXGIFactory2 = adapter.GetParent().map_err(step("no DXGI factory"))?;
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(
-                    &device,
-                    setup.window,
-                    &DXGI_SWAP_CHAIN_DESC1 {
-                        Width: size[0],
-                        Height: size[1],
-                        // Not an sRGB format: wallpapers calculate in sRGB values.
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                        BufferCount: 2,
-                        Scaling: DXGI_SCALING_STRETCH,
-                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                        AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-                        ..Default::default()
-                    },
-                    None,
-                    None,
-                )
-                .map_err(step("cannot create the desktop surface"))?;
-
-            let back: ID3D11Texture2D = swap_chain
-                .GetBuffer(0)
-                .map_err(step("cannot read the desktop surface"))?;
-            let (mut target, mut uniforms, mut vs, mut ps) = (None, None, None, None);
-            device
-                .CreateRenderTargetView(&back, None, Some(&mut target))
-                .map_err(step("cannot draw to the desktop surface"))?;
+            let swap_chain = match output {
+                Output::Window(window) => Some(
+                    create_swap_chain(&adapter, &device, window, size)
+                        .map_err(step("cannot create the desktop surface"))?,
+                ),
+                Output::Texture => None,
+            };
+            let (mut uniforms, mut vs) = (None, None);
             device
                 .CreateBuffer(
                     &D3D11_BUFFER_DESC {
@@ -170,81 +147,204 @@ impl Gpu {
                 )
                 .map_err(step("cannot create the uniform buffer"))?;
             device
-                .CreateVertexShader(&vertex, None, Some(&mut vs))
+                .CreateVertexShader(&scene.vertex, None, Some(&mut vs))
                 .map_err(step("cannot create the vertex shader"))?;
-            device
-                .CreatePixelShader(&pixel, None, Some(&mut ps))
-                .map_err(step("cannot create the wallpaper shader"))?;
             let uniforms: ID3D11Buffer = created(uniforms, "uniform buffer")?;
 
             // None of this changes between frames, so it is set only once.
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(vs.as_ref(), None);
-            context.PSSetShader(ps.as_ref(), None);
             context.PSSetConstantBuffers(0, Some(&[Some(uniforms.clone())]));
-            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+
+            let name = adapter.GetDesc1().map_or([0; 128], |d| d.Description);
+            let length = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            let mut gpu = Self {
+                timer: Timer::new(&device).map_err(step("cannot measure GPU time"))?,
+                device,
+                context,
+                swap_chain,
+                target: None,
+                uniforms,
+                values: [0.0; UNIFORMS],
+                frame: 0,
+                monitor,
+                size,
+                adapter: String::from_utf16_lossy(&name[..length]),
+            };
+            gpu.load(scene)?;
+            Ok(gpu)
+        }
+    }
+
+    /// Switches to another wallpaper. If its shader is refused, the old one stays.
+    pub fn load(&mut self, scene: &Scene) -> Fallible<()> {
+        let size = render_size(self.monitor, scene.settings.scale);
+        unsafe {
+            let mut ps = None;
+            self.device
+                .CreatePixelShader(&scene.pixel, None, Some(&mut ps))
+                .map_err(step("the driver refused the wallpaper shader"))?;
+            let ps: ID3D11PixelShader = created(ps, "wallpaper shader")?;
+
+            if size != self.size || self.target.is_none() {
+                // The old buffers must be unused before they can be replaced.
+                self.context.OMSetRenderTargets(None, None);
+                self.target = None;
+                self.size = size;
+                self.target = Some(self.create_target()?);
+            }
+            self.context.PSSetShader(&ps, None);
+            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: size[0] as f32,
                 Height: size[1] as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
+        }
+        self.values[0] = size[0] as f32;
+        self.values[1] = size[1] as f32;
+        self.values[8..].copy_from_slice(scene.settings.colors.map(srgb).as_flattened());
+        Ok(())
+    }
 
-            let mut values = [0.0; UNIFORMS];
-            values[0] = size[0] as f32;
-            values[1] = size[1] as f32;
-            values[8..].copy_from_slice(setup.colors.map(srgb).as_flattened());
-
-            let timer = if setup.gpu_time {
-                Some(Timer::new(&device).map_err(step("cannot measure GPU time"))?)
-            } else {
-                None
+    fn create_target(&self) -> Fallible<ID3D11RenderTargetView> {
+        let [width, height] = self.size;
+        unsafe {
+            let texture: ID3D11Texture2D = match &self.swap_chain {
+                Some(chain) => {
+                    chain
+                        .ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, Default::default())
+                        .map_err(step("cannot resize the desktop surface"))?;
+                    chain
+                        .GetBuffer(0)
+                        .map_err(step("cannot read the desktop surface"))?
+                }
+                None => {
+                    let mut texture = None;
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: width,
+                        Height: height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: FORMAT,
+                        SampleDesc: ONE_SAMPLE,
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                        ..Default::default()
+                    };
+                    self.device
+                        .CreateTexture2D(&desc, None, Some(&mut texture))
+                        .map_err(step("cannot create a texture"))?;
+                    created(texture, "texture")?
+                }
             };
-            let name = adapter
-                .GetDesc1()
-                .map(|d| d.Description)
-                .unwrap_or([0; 128]);
-            let length = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-
-            Ok(Self {
-                context,
-                swap_chain,
-                target,
-                uniforms,
-                values,
-                timer,
-                frame: 0,
-                adapter: String::from_utf16_lossy(&name[..length]),
-            })
+            let mut target = None;
+            self.device
+                .CreateRenderTargetView(&texture, None, Some(&mut target))
+                .map_err(step("cannot draw to the surface"))?;
+            created(target, "render target")
         }
     }
 
     /// Draws one frame. Returns the GPU time of an earlier frame when one is ready.
     pub fn render(&mut self, inputs: &Inputs) -> Fallible<Option<f32>> {
-        self.values[2..4].copy_from_slice(&inputs.mouse);
-        self.values[4] = inputs.time;
-        let context = &self.context;
-
-        let gpu_ms = self.timer.as_mut().and_then(|t| t.collect(context));
-        let timer = self
-            .timer
-            .as_mut()
-            .filter(|t| self.frame.is_multiple_of(TIMED_EVERY) && !t.pending);
+        let gpu_ms = self.timer.collect(&self.context);
+        let timed = self.frame.is_multiple_of(TIMED_EVERY) && !self.timer.pending;
         self.frame += 1;
-
-        unsafe {
-            context.UpdateSubresource(&self.uniforms, 0, None, self.values.as_ptr().cast(), 0, 0);
-            // Presenting unbinds the target, so this one is set for every frame.
-            context.OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
-            match timer {
-                Some(t) => t.measure(context, || context.Draw(3, 0)),
-                None => context.Draw(3, 0),
-            }
-            self.swap_chain
-                .Present(1, DXGI_PRESENT(0))
+        self.draw(inputs, timed);
+        if let Some(chain) = &self.swap_chain {
+            unsafe { chain.Present(1, DXGI_PRESENT(0)) }
                 .ok()
                 .map_err(step("the GPU stopped working"))?;
         }
         Ok(gpu_ms)
+    }
+
+    fn draw(&mut self, inputs: &Inputs, timed: bool) {
+        self.values[2..4].copy_from_slice(&inputs.mouse);
+        self.values[4] = inputs.time;
+        let context = &self.context;
+        unsafe {
+            context.UpdateSubresource(&self.uniforms, 0, None, self.values.as_ptr().cast(), 0, 0);
+            // Presenting unbinds the target, so this one is set for every frame.
+            context.OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
+            if timed {
+                self.timer.measure(context, || context.Draw(3, 0));
+            } else {
+                context.Draw(3, 0);
+            }
+        }
+    }
+
+    /// Median GPU time in milliseconds over a number of frames at different times.
+    /// The first frames are left out, because the GPU has to raise its clock first.
+    pub fn measure(&mut self, frames: u32) -> Fallible<f32> {
+        let mut samples = Vec::new();
+        for i in 0..frames {
+            let time = i as f32 * 0.37;
+            self.draw(
+                &Inputs {
+                    mouse: [0.5; 2],
+                    time,
+                },
+                true,
+            );
+            unsafe { self.context.Flush() };
+            let start = Instant::now();
+            while self.timer.pending {
+                if let Some(ms) = self.timer.collect(&self.context)
+                    && i >= frames / 4
+                {
+                    samples.push(ms);
+                }
+                if self.hung() || start.elapsed() > Duration::from_secs(5) {
+                    return Err("the GPU did not finish a frame".into());
+                }
+                std::thread::yield_now();
+            }
+        }
+        samples.sort_by(f32::total_cmp);
+        samples
+            .get(samples.len() / 2)
+            .copied()
+            .ok_or_else(|| "the GPU reported no times".into())
+    }
+
+    /// Whether Windows had to stop the GPU because our own drawing took too long.
+    pub fn hung(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }
+            .is_err_and(|e| e.code() == DXGI_ERROR_DEVICE_HUNG)
+    }
+}
+
+fn create_swap_chain(
+    adapter: &IDXGIAdapter1,
+    device: &ID3D11Device,
+    window: HWND,
+    size: [u32; 2],
+) -> windows::core::Result<IDXGISwapChain1> {
+    unsafe {
+        let dxgi: IDXGIDevice1 = device.cast()?;
+        dxgi.SetMaximumFrameLatency(1)?;
+        let factory: IDXGIFactory2 = adapter.GetParent()?;
+        factory.CreateSwapChainForHwnd(
+            device,
+            window,
+            &DXGI_SWAP_CHAIN_DESC1 {
+                Width: size[0],
+                Height: size[1],
+                Format: FORMAT,
+                SampleDesc: ONE_SAMPLE,
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
     }
 }
 
@@ -316,13 +416,14 @@ impl Timer {
             return None;
         }
         let range: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT = read(context, &self.range);
-        if range.Frequency == 0 {
+        let begin: u64 = read(context, &self.begin);
+        let end: u64 = read(context, &self.end);
+        // The three become ready one by one, on AMD the range even first.
+        if range.Frequency == 0 || begin == 0 || end == 0 {
             return None;
         }
         self.pending = false;
-        let begin: u64 = read(context, &self.begin);
-        let end: u64 = read(context, &self.end);
-        (!range.Disjoint.as_bool() && begin != 0 && end > begin)
+        (!range.Disjoint.as_bool() && end > begin)
             .then(|| ((end - begin) as f64 / range.Frequency as f64 * 1000.0) as f32)
     }
 }
@@ -341,5 +442,107 @@ mod tests {
         assert_eq!(render_size([2560, 1440], 0.5), [1280, 720]);
         assert_eq!(render_size([2560, 1440], 1.0), [2560, 1440]);
         assert_eq!(render_size([1, 1], 0.25), [1, 1]);
+    }
+
+    /// The picture as rows of BGRA pixels.
+    fn read_back(gpu: &Gpu) -> Vec<u8> {
+        let [width, height] = gpu.size.map(|v| v as usize);
+        unsafe {
+            let source = gpu.target.as_ref().unwrap().GetResource().unwrap();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: gpu.size[0],
+                Height: gpu.size[1],
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: FORMAT,
+                SampleDesc: ONE_SAMPLE,
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut copy = None;
+            gpu.device
+                .CreateTexture2D(&desc, None, Some(&mut copy))
+                .unwrap();
+            let copy = copy.unwrap();
+            gpu.context.CopyResource(&copy, &source);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context
+                .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                .unwrap();
+            let all =
+                std::slice::from_raw_parts(map.pData.cast::<u8>(), map.RowPitch as usize * height);
+            all.chunks(map.RowPitch as usize)
+                .flat_map(|row| row[..width * 4].to_vec())
+                .collect()
+        }
+    }
+
+    fn save_bmp(file: &std::path::Path, size: [u32; 2], pixels: &[u8]) {
+        let mut bmp = b"BM".to_vec();
+        for v in [54 + pixels.len() as u32, 0, 54, 40, size[0]] {
+            bmp.extend(v.to_le_bytes());
+        }
+        // A negative height means top to bottom.
+        bmp.extend((-(size[1] as i32)).to_le_bytes());
+        bmp.extend([1, 0, 32, 0]);
+        bmp.extend([0; 24]);
+        bmp.extend(pixels);
+        std::fs::write(file, bmp).unwrap();
+    }
+
+    /// Draws every wallpaper in three shapes to `target/preview`, to look at them:
+    /// `cargo test previews -- --ignored`. Needs a GPU.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn previews() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let output = root.join("target/preview");
+        std::fs::create_dir_all(&output).unwrap();
+        for entry in std::fs::read_dir(root.join("wallpapers")).unwrap() {
+            let folder = entry.unwrap().path();
+            if !folder.is_dir() {
+                continue;
+            }
+            let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+            let source = crate::wallpaper::Source::read(&folder).unwrap();
+            let scene = Scene {
+                settings: crate::wallpaper::Settings::parse(&source.json).unwrap(),
+                vertex: crate::shader::compile_vertex().unwrap(),
+                pixel: crate::shader::compile_wallpaper(&source.wgsl).unwrap(),
+            };
+            for (shape, size) in [
+                ("wide", [1920, 1080]),
+                ("ultrawide", [2560, 1080]),
+                ("portrait", [1080, 1920]),
+            ] {
+                let mut gpu = Gpu::new(Output::Texture, HMONITOR::default(), size, &scene).unwrap();
+                let mut draw = |time| {
+                    let mouse = [0.5; 2];
+                    gpu.draw(&Inputs { mouse, time }, false);
+                    read_back(&gpu)
+                };
+                let picture = draw(60.0);
+                // Icon labels are white, so the picture must not be bright.
+                let mean = picture
+                    .chunks(4)
+                    .map(|p| p[..3].iter().map(|&v| v as u64).sum::<u64>())
+                    .sum::<u64>()
+                    / (picture.len() as u64 / 4 * 3);
+                assert!((5..150).contains(&mean), "{name}: brightness {mean}");
+                // One frame later nothing may jump, also after hours.
+                for time in [60.0, 14_000.0] {
+                    let (a, b) = (draw(time), draw(time + 1.0 / 30.0));
+                    let jumps = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 40);
+                    let share = jumps.count() as f64 / a.len() as f64;
+                    assert!(share < 0.002, "{name}: {share} of the picture jumps");
+                }
+                save_bmp(
+                    &output.join(format!("{name}-{shape}.bmp")),
+                    gpu.size,
+                    &picture,
+                );
+            }
+        }
     }
 }

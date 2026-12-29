@@ -1,0 +1,45 @@
+[package]
+name = "driftwall"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A low-overhead live wallpaper engine for Windows"
+repository = "https://github.com/ordframe/Driftwall"
+publish = false
+
+[dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "wgsl"] }
+
+# Same version that wgpu uses internally, so the bindings are built only once.
+[dependencies.windows]
+version = "0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+naga = { version = "31.0.1", features = ["wgsl-in"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Optimized but quick to link, for trying things out: cargo build --profile quick
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

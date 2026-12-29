@@ -1,0 +1,77 @@
+<!doctype html>
+<!-- The Driftwall example shader as a web page, for a fair comparison with engines
+     that play web wallpapers. Same math, 30 fps, render scale 0.5. -->
+<meta charset="utf-8">
+<title>Slow Tide</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #071326; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+<canvas id="c"></canvas>
+<script type="x-shader/x-fragment" id="fs">#version 300 es
+precision highp float;
+uniform vec2 resolution;
+uniform float time;
+uniform vec3 color1, color2, color3;
+out vec4 result;
+void main() {
+    vec2 uv = vec2(gl_FragCoord.x, resolution.y - gl_FragCoord.y) / resolution;
+    float aspect = resolution.x / resolution.y;
+    float x = uv.x * aspect;
+    vec3 color = mix(color1, color2, uv.y * 0.6);
+    for (int i = 0; i < 4; i++) {
+        float n = float(i);
+        float wave = 0.45 + n * 0.13
+            + 0.05 * sin(x * (1.6 + n * 0.5) + time * (0.20 + n * 0.04) + n * 1.7);
+        float body = smoothstep(wave, wave + 0.25, uv.y);
+        color = mix(color, color3, body * 0.16);
+    }
+    result = vec4(color, 1.0);
+}
+</script>
+<script>
+const FPS = 30, SCALE = 0.5;
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false });
+const program = gl.createProgram();
+for (const [type, source] of [
+  [gl.VERTEX_SHADER, `#version 300 es
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`],
+  [gl.FRAGMENT_SHADER, document.getElementById("fs").textContent],
+]) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(shader);
+  gl.attachShader(program, shader);
+}
+gl.linkProgram(program);
+gl.useProgram(program);
+const at = (name) => gl.getUniformLocation(program, name);
+gl.uniform3f(at("color1"), 0x07 / 255, 0x13 / 255, 0x26 / 255);
+gl.uniform3f(at("color2"), 0x14 / 255, 0x50 / 255, 0x6b / 255);
+gl.uniform3f(at("color3"), 0x6f / 255, 0xc3 / 255, 0xb2 / 255);
+
+function resize() {
+  canvas.width = Math.round(innerWidth * devicePixelRatio * SCALE);
+  canvas.height = Math.round(innerHeight * devicePixelRatio * SCALE);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.uniform2f(at("resolution"), canvas.width, canvas.height);
+}
+addEventListener("resize", resize);
+resize();
+
+let next = 0;
+window.frames_drawn = 0;
+requestAnimationFrame(function frame(now) {
+  requestAnimationFrame(frame);
+  if (now < next - 2) return;
+  next = Math.max(next + 1000 / FPS, now);
+  gl.uniform1f(at("time"), now / 1000);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  window.frames_drawn++;
+});
+</script>
